@@ -67,6 +67,10 @@ class PhotoOrganizer:
 
         if not image_to_people:
             print("❌ No labeled faces to organize")
+            print(f"   Total faces: {len(face_data)}")
+            print(f"   Faces with labels: {len(labels)}")
+            if len(labels) > 0:
+                print(f"   Sample labels: {list(labels.items())[:3]}")
             return {}
 
         # Get unique people and create folders
@@ -143,6 +147,9 @@ class PhotoOrganizer:
         """
         if report_path is None:
             report_path = os.path.join(self.output_dir, "organization_report.txt")
+
+        # Ensure output directory exists
+        os.makedirs(os.path.dirname(report_path), exist_ok=True)
 
         total_images = sum(data['count'] for data in stats.values())
 

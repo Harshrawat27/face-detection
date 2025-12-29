@@ -16,6 +16,7 @@ from scan import ImageScanner
 from embeddings import FaceEmbedder
 from labeling import LabelManager
 from classify import FaceClassifier
+from cluster import FaceClusterer
 from organize import PhotoOrganizer
 
 
@@ -37,10 +38,16 @@ def init_session_state():
         st.session_state.embedder = None
     if 'label_manager' not in st.session_state:
         st.session_state.label_manager = LabelManager()
+    if 'clusterer' not in st.session_state:
+        st.session_state.clusterer = FaceClusterer()
+    if 'clusters' not in st.session_state:
+        st.session_state.clusters = None
     if 'scan_complete' not in st.session_state:
         st.session_state.scan_complete = False
     if 'embeddings_complete' not in st.session_state:
         st.session_state.embeddings_complete = False
+    if 'clustering_complete' not in st.session_state:
+        st.session_state.clustering_complete = False
 
 
 def load_face_data() -> List[Dict]:
@@ -308,14 +315,182 @@ def page_embeddings():
                 st.session_state.embeddings_complete = True
 
                 st.success("✓ Embeddings generated successfully!")
-                st.info("👉 Next: Go to 'Auto-Assign' to classify faces")
+                st.info("👉 Next: Go to 'Auto-Cluster People' to automatically group faces")
 
             except Exception as e:
                 st.error(f"❌ Error generating embeddings: {e}")
 
 
 # ============================================================================
-# PAGE 4: AUTO-ASSIGN LABELS
+# PAGE 4: AUTO-CLUSTER PEOPLE
+# ============================================================================
+
+def page_cluster():
+    """Auto-cluster faces into people groups"""
+    st.title("👥 Step 4: Auto-Cluster People")
+    st.markdown("Automatically group similar faces (like Google Photos)")
+
+    face_data = load_face_data()
+
+    if not face_data:
+        st.warning("⚠️ No faces detected yet. Please scan images first.")
+        return
+
+    # Check embeddings
+    embeddings_exist = face_data[0].get('embedding') is not None if face_data else False
+    if not embeddings_exist:
+        st.warning("⚠️ Please generate embeddings first")
+        return
+
+    # Load existing clusters if available
+    clusterer = st.session_state.clusterer
+    if st.session_state.clusters is None:
+        clusters = clusterer.load_clusters()
+        if clusters:
+            st.session_state.clusters = clusters
+            st.session_state.clustering_complete = True
+
+    st.divider()
+
+    # Clustering parameters
+    st.subheader("⚙️ Clustering Settings")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        eps = st.slider(
+            "Similarity Threshold (eps)",
+            min_value=0.3,
+            max_value=0.8,
+            value=0.5,
+            step=0.05,
+            help="Lower = stricter grouping (fewer false matches), Higher = looser grouping (may merge different people)"
+        )
+
+    with col2:
+        min_samples = st.slider(
+            "Minimum Faces per Person",
+            min_value=2,
+            max_value=10,
+            value=3,
+            help="Minimum faces needed to create a person cluster"
+        )
+
+    # Cluster button
+    if st.button("🚀 Auto-Cluster Faces", type="primary"):
+        with st.spinner("Clustering faces..."):
+            try:
+                clusters = clusterer.cluster_faces(face_data, eps=eps, min_samples=min_samples)
+
+                if not clusters:
+                    st.warning("No clusters found. Try adjusting parameters.")
+                else:
+                    st.session_state.clusters = clusters
+                    st.session_state.clustering_complete = True
+                    clusterer.save_clusters(clusters)
+
+                    st.success(f"✓ Found {len(clusters)} people!")
+                    st.rerun()
+
+            except Exception as e:
+                st.error(f"❌ Error during clustering: {e}")
+
+    # Display clusters if available
+    if st.session_state.clusters:
+        st.divider()
+        st.subheader("🎭 Discovered People")
+
+        clusters = st.session_state.clusters
+
+        # Get representatives
+        representatives = clusterer.get_cluster_representatives(face_data, clusters)
+        face_dict = {f['face_id']: f for f in face_data}
+
+        # Show stats
+        stats = clusterer.get_cluster_stats(clusters)
+        col1, col2, col3 = st.columns(3)
+        col1.metric("People Found", stats['num_clusters'])
+        col2.metric("Total Faces Grouped", stats['total_faces'])
+        col3.metric("Avg Faces/Person", f"{stats['average_size']:.1f}")
+
+        st.divider()
+
+        # Display clusters in grid
+        st.markdown("**Click on a face to name the person or download their photos**")
+
+        cols_per_row = 4
+        cluster_ids = sorted(clusters.keys(), key=lambda x: len(clusters[x]), reverse=True)
+
+        for idx, cluster_id in enumerate(cluster_ids):
+            if idx % cols_per_row == 0:
+                cols = st.columns(cols_per_row)
+
+            with cols[idx % cols_per_row]:
+                # Show representative face
+                rep_face_id = representatives[cluster_id]
+                rep_face = face_dict[rep_face_id]
+
+                try:
+                    face_img = Image.fromarray(rep_face['face_crop'])
+                    st.image(face_img, use_container_width=True)
+                except:
+                    st.error("Image error")
+
+                # Show cluster info
+                num_faces = len(clusters[cluster_id])
+                num_images = len(clusterer.get_images_for_cluster(cluster_id, clusters, face_data))
+
+                # Check if named
+                current_name = clusterer.get_cluster_name(cluster_id)
+
+                if current_name:
+                    st.success(f"**{current_name.title()}**")
+                    st.caption(f"{num_faces} faces • {num_images} images")
+                else:
+                    st.info(f"**Person {cluster_id}**")
+                    st.caption(f"{num_faces} faces • {num_images} images")
+
+                # Name input
+                with st.expander("✏️ Name / Download"):
+                    if current_name:
+                        st.write(f"Current: **{current_name.title()}**")
+
+                    with st.form(key=f"name_form_{cluster_id}"):
+                        name_input = st.text_input(
+                            "Name this person",
+                            value=current_name or "",
+                            key=f"name_input_{cluster_id}",
+                            placeholder="e.g., mom"
+                        )
+                        submit = st.form_submit_button("Save Name")
+
+                        if submit and name_input:
+                            clusterer.assign_cluster_name(cluster_id, name_input)
+                            clusterer.save_clusters(clusters)
+                            st.success(f"✓ Named: {name_input.title()}")
+                            st.rerun()
+
+                    # Download button
+                    if st.button("📥 Download Photos", key=f"download_{cluster_id}"):
+                        st.session_state[f'download_cluster_{cluster_id}'] = True
+                        st.rerun()
+
+        st.divider()
+        st.info("👉 **Next Steps:** Name your people above, then go to 'Organize & Download' to create folders")
+
+        # Optional manual labeling prompt
+        with st.expander("🔧 Advanced: Manual Refinement"):
+            st.markdown("""
+            **Want more control?**
+
+            - Go to **'Manual Labeling'** to label additional faces
+            - Go to **'KNN Classification'** to use supervised learning
+            - This is optional - clustering often works great on its own!
+            """)
+
+
+# ============================================================================
+# PAGE 5: MANUAL LABELING (OPTIONAL)
 # ============================================================================
 
 def page_classify():
@@ -420,27 +595,59 @@ def page_classify():
 
 def page_organize():
     """Organize photos into folders"""
-    st.title("📂 Step 5: Organize Photos")
-    st.markdown("Create folders and copy images")
+    st.title("📂 Step 6: Organize & Download")
+    st.markdown("Create folders and download organized photos")
 
     face_data = load_face_data()
     label_manager = st.session_state.label_manager
+    clusterer = st.session_state.clusterer
 
     if not face_data:
         st.warning("⚠️ No faces detected yet. Please scan images first.")
         return
 
-    # Statistics
-    all_labels = label_manager.get_all_labels()
-    unique_people = label_manager.get_unique_labels()
+    # Determine source: clusters or manual labels
+    use_clusters = False
+    all_labels = {}
 
+    # Priority 1: Check for named clusters
+    if st.session_state.clusters:
+        clusters = st.session_state.clusters
+        for cluster_id, face_ids in clusters.items():
+            cluster_name = clusterer.get_cluster_name(cluster_id)
+            if cluster_name:
+                for face_id in face_ids:
+                    all_labels[face_id] = cluster_name
+
+        if len(all_labels) > 0:
+            use_clusters = True
+            st.info(f"ℹ️ Using cluster-based organization ({len(all_labels)} labeled faces from {len(clusterer.cluster_names)} named clusters)")
+
+    # Priority 2: Manual labels as fallback or supplement
+    manual_labels = label_manager.get_all_labels()
+    if not use_clusters and len(manual_labels) > 0:
+        all_labels = manual_labels
+        st.info(f"ℹ️ Using manual labels ({len(all_labels)} labeled faces)")
+    elif not use_clusters and len(manual_labels) == 0:
+        # No labels at all
+        pass
+
+    # Merge both if available
+    if use_clusters and len(manual_labels) > 0:
+        for face_id, label in manual_labels.items():
+            if face_id not in all_labels:
+                all_labels[face_id] = label
+
+    unique_people = sorted(list(set(all_labels.values()))) if all_labels else []
+
+    # Statistics
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Faces", len(face_data))
     col2.metric("Labeled Faces", len(all_labels))
     col3.metric("Unique People", len(unique_people))
 
     if not unique_people:
-        st.warning("⚠️ No labels found. Please label faces first.")
+        st.warning("⚠️ No people found. Please either:\n- Auto-cluster faces and name them, OR\n- Manually label faces")
         return
 
     st.divider()
@@ -464,10 +671,15 @@ def page_organize():
     st.subheader("Folders to Create")
     st.write("The following person folders will be created:")
 
+    # Count faces per person
+    person_counts = {}
+    for label in all_labels.values():
+        person_counts[label] = person_counts.get(label, 0) + 1
+
     cols = st.columns(min(4, len(unique_people)))
     for idx, person in enumerate(sorted(unique_people)):
         with cols[idx % len(cols)]:
-            count = label_manager.get_label_counts()[person]
+            count = person_counts.get(person, 0)
             st.info(f"**{person.title()}**\n{count} faces")
 
     st.divider()
@@ -520,10 +732,11 @@ def sidebar():
             "Navigation",
             [
                 "1. Scan Images",
-                "2. Label Faces",
-                "3. Generate Embeddings",
-                "4. Auto-Assign",
-                "5. Organize Photos"
+                "2. Generate Embeddings",
+                "3. Auto-Cluster People",
+                "4. Manual Labeling (Optional)",
+                "5. KNN Classification (Optional)",
+                "6. Organize & Download"
             ],
             label_visibility="collapsed"
         )
@@ -576,11 +789,13 @@ def main():
     # Route to appropriate page
     if "Scan" in page:
         page_scan()
-    elif "Label" in page:
-        page_label()
     elif "Embeddings" in page:
         page_embeddings()
-    elif "Auto-Assign" in page:
+    elif "Auto-Cluster" in page:
+        page_cluster()
+    elif "Manual Labeling" in page:
+        page_label()
+    elif "KNN Classification" in page:
         page_classify()
     elif "Organize" in page:
         page_organize()
